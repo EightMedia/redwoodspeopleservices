@@ -120,7 +120,7 @@ De oude site draaide op WordPress met Elementor en WooCommerce. Die combinatie g
 
 ## 5. Lokaal werken
 
-Vereist Node 22.12 of hoger (zie `.nvmrc`).
+Vereist Node 22.24 of hoger (zie `.nvmrc`).
 
 ```bash
 npm install        # eenmalig

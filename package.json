@@ -1,7 +1,7 @@
 {
   "name": "redwoodspeopleservices",
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "scripts": {
     "dev": "astro dev",
@@ -20,10 +20,27 @@
     "@tailwindcss/typography": "^0.5.20",
     "@tailwindcss/vite": "^4.3.3",
     "@vercel/speed-insights": "^2.0.0",
-    "astro": "^7.4.4",
+    "astro": "^7.4.7",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "resend": "^6.35.0",
     "tailwindcss": "^4.3.3"
+  },
+  "overrides": {
+    "@vercel/nft": {
+      "glob": "^14.0.6"
+    },
+    "@vercel/routing-utils": {
+      "path-to-regexp": "^6.3.0"
+    },
+    "@tailwindcss/typography": {
+      "postcss-selector-parser": "^6.1.5"
+    },
+    "@keystatic/core": {
+      "minimatch": "^11.0.8"
+    },
+    "tar": "^8.0.2",
+    "cross-spawn": "^7.1.1",
+    "css-what": "^8.1.0"
   }
 }
