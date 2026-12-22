@@ -12,7 +12,11 @@ export default defineConfig({
   adapter: vercel(),
   trailingSlash: "ignore",
   integrations: [react(), keystatic(), sitemap({ filter: (page) => !page.includes("/bedankt/") && !page.includes("/keystatic") })],
-  vite: { plugins: [tailwindcss()] },
+  vite: {
+    plugins: [tailwindcss()],
+    // Never inline scripts, so the CSP in vercel.json can do without 'unsafe-inline'.
+    build: { assetsInlineLimit: (file) => (/\.m?js$/.test(file) ? false : undefined) },
+  },
   image: {
     // Vercel's image service is used in production; sharp locally.
   },
