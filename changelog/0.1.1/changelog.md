@@ -9,4 +9,5 @@
   `postcss-selector-parser`.
 - PR-checks toegevoegd: secrets, dependencies, Semgrep, build met homepage-check,
   en versie met changelog.
+- Node 22.12.0 → 22.24.0 in `.nvmrc`; Astro 7.5 vereist minimaal 22.23.4.
 - Wekelijkse `npm audit`.
