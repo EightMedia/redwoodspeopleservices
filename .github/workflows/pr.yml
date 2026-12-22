@@ -1,0 +1,276 @@
+# Public repo: cannot call the shared reusable workflows, which are private.
+# These inline jobs mirror the shared suite: secrets, audit, Semgrep, build with
+# homepage check, and version bump with changelog.
+name: PR checks
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BETTERLEAKS_IMAGE: ghcr.io/betterleaks/betterleaks@sha256:e3b95b0db6c2735db17165c009b0ad6d9cef34fb4578659232b98f69d7346cac
+  SEMGREP_VERSION: "1.189.0"
+
+jobs:
+  secrets:
+    name: Secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Betterleaks op de PR-commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            BASE_SHA="$(git merge-base origin/${{ github.event.repository.default_branch }} HEAD)"
+            HEAD_SHA="$(git rev-parse HEAD)"
+          fi
+          echo "Scan: $BASE_SHA..$HEAD_SHA"
+
+          docker pull -q "$BETTERLEAKS_IMAGE" >/dev/null
+          rc=0
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/repo" \
+            -v "$RUNNER_TEMP:/out" \
+            -w /repo \
+            "$BETTERLEAKS_IMAGE" git /repo \
+              --log-opts="$BASE_SHA..$HEAD_SHA" \
+              --redact=100 \
+              --no-banner \
+              --report-format json \
+              --report-path /out/betterleaks.json \
+              --exit-code 2 || rc=$?
+
+          if [ "$rc" -eq 0 ]; then
+            echo "Geen secrets gevonden in de commits van deze PR." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$rc" -ne 2 ]; then
+            echo "::error::Betterleaks kon niet draaien (exit $rc)."
+            exit "$rc"
+          fi
+
+          {
+            echo "### Secrets gevonden"
+            echo
+            echo "| Regel | Bestand | Regelnr. | Commit |"
+            echo "|---|---|---|---|"
+            jq -r '.[] | "| \(.RuleID) | \(.File) | \(.StartLine) | \(.Commit[0:8]) |"' "$RUNNER_TEMP/betterleaks.json"
+            echo
+            echo "Verwijder het secret uit de code én roteer het bij de dienst: het staat al in de git-history."
+            echo "Valse melding? Zet de fingerprint in \`.betterleaksignore\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "::error file=\(.File),line=\(.StartLine)::Mogelijk secret (\(.RuleID)) in commit \(.Commit[0:8]). Fingerprint: \(.Fingerprint)"' "$RUNNER_TEMP/betterleaks.json"
+          exit 1
+
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+  semgrep:
+    name: Semgrep
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Semgrep installeren
+        run: pipx install "semgrep==$SEMGREP_VERSION"
+
+      - name: Eight-regels
+        run: |
+          cat > "$RUNNER_TEMP/eight.yml" <<'YAML'
+          rules:
+            - id: eight.groq-string-interpolation
+              languages: [javascript, typescript]
+              severity: WARNING
+              message: >-
+                GROQ-query met string-interpolatie. Gebruik parameters om injectie te voorkomen.
+              patterns:
+                - pattern-either:
+                    - pattern: groq`...${...}...`
+                    - pattern: $CLIENT.fetch(`...${...}...`)
+              metadata:
+                category: security
+
+            - id: eight.next-public-secret
+              languages: [javascript, typescript]
+              severity: ERROR
+              message: >-
+                NEXT_PUBLIC_* env vars komen in de browser terecht en mogen geen TOKEN, SECRET of PRIVATE bevatten.
+              pattern-regex: NEXT_PUBLIC_[A-Z0-9_]*(TOKEN|SECRET|PRIVATE)[A-Z0-9_]*
+              metadata:
+                category: security
+          YAML
+
+      - name: Semgrep op nieuwe code
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CONFIGS: p/javascript p/typescript p/react
+        run: |
+          set -uo pipefail
+          if [ -z "$BASE_SHA" ]; then
+            BASE_SHA="$(git merge-base origin/${{ github.event.repository.default_branch }} HEAD)"
+          fi
+          args=(scan --metrics=off --quiet --json --output "$RUNNER_TEMP/semgrep.json" --baseline-commit "$BASE_SHA")
+          for c in $CONFIGS; do args+=(--config "$c"); done
+          args+=(--config "$RUNNER_TEMP/eight.yml")
+          [ -f .semgrep.yml ] && args+=(--config .semgrep.yml)
+
+          rc=0; semgrep "${args[@]}" . || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Semgrep kon niet draaien (exit $rc)."
+            exit "$rc"
+          fi
+
+          jq -r '.results[] |
+            (if .extra.severity == "ERROR" then "error" else "warning" end) as $lvl
+            | (.check_id | sub("^.*_temp\\."; "")) as $id
+            | "::\($lvl) file=\(.path),line=\(.start.line)::\($id): \(.extra.message | gsub("\n"; " "))"' \
+            "$RUNNER_TEMP/semgrep.json"
+
+          errors=$(jq '[.results[] | select(.extra.severity == "ERROR")] | length' "$RUNNER_TEMP/semgrep.json")
+          warnings=$(jq '[.results[] | select(.extra.severity != "ERROR")] | length' "$RUNNER_TEMP/semgrep.json")
+          echo "Semgrep: $errors errors, $warnings warnings in nieuwe code." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$errors" -gt 0 ]; then
+            echo "::error::Semgrep vond $errors bevinding(en) met severity ERROR. Los ze op of markeer een valse melding met een 'nosemgrep'-comment."
+            exit 1
+          fi
+
+  build:
+    name: Build and homepage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # The Vercel adapter has no local server, so serve the static output.
+      - name: Check homepage
+        run: |
+          set -euo pipefail
+          python3 -m http.server 3000 --directory .vercel/output/static >/dev/null 2>&1 &
+          trap 'kill $!' EXIT
+          code=$(curl -s -o /dev/null -w '%{http_code}' --retry 15 --retry-delay 1 --retry-connrefused http://localhost:3000/)
+          if [ "$code" != "200" ]; then
+            echo "::error::Homepage returned HTTP $code, expected 200."
+            exit 1
+          fi
+
+  release:
+    name: Version and changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: ${{ github.event.pull_request.user.login != 'dependabot[bot]' }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check version bump and changelog
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          node - <<'JS'
+          const { execFileSync } = require("node:child_process");
+
+          const git = (...args) =>
+            execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+          const fail = (msg) => { console.log(`::error::${msg}`); process.exitCode = 1; };
+
+          let base = process.env.BASE_SHA;
+          let head = process.env.HEAD_SHA;
+          if (!base || !head) {
+            head = git("rev-parse", "HEAD");
+            base = git("rev-parse", `origin/${process.env.DEFAULT_BRANCH}`);
+          }
+
+          const changed = git("diff", "--name-only", `${base}...${head}`).split("\n").filter(Boolean);
+          const docsOnly = changed.length > 0 && changed.every(
+            (f) => f.endsWith(".md") || f.startsWith("docs/")
+          );
+          if (docsOnly) {
+            console.log("::notice::Docs-only PR; no version bump required.");
+            process.exit(0);
+          }
+
+          const readVersion = (sha) => {
+            try {
+              return JSON.parse(git("show", `${sha}:package.json`)).version ?? null;
+            } catch {
+              return null;
+            }
+          };
+
+          const parse = (v) => {
+            const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(v ?? "");
+            return m ? { core: [+m[1], +m[2], +m[3]], pre: m[4] ? m[4].split(".") : [] } : null;
+          };
+          const compare = (a, b) => {
+            for (let i = 0; i < 3; i++) if (a.core[i] !== b.core[i]) return a.core[i] - b.core[i];
+            if (!a.pre.length || !b.pre.length) return b.pre.length - a.pre.length;
+            return 0;
+          };
+
+          const baseVersion = readVersion(base) ?? "0.0.0";
+          const headVersion = readVersion(head);
+          if (!headVersion) fail('No "version" in package.json.');
+          else if (!parse(headVersion) || !parse(baseVersion)) fail("Invalid semver in package.json.");
+          else if (compare(parse(headVersion), parse(baseVersion)) <= 0) {
+            fail(`Version not bumped: ${process.env.DEFAULT_BRANCH}=${baseVersion}, PR=${headVersion}.`);
+          } else {
+            console.log(`Version: ${baseVersion} → ${headVersion}`);
+          }
+
+          const changelog = `changelog/${headVersion}/changelog.md`;
+          let content = "";
+          try { content = git("show", `${head}:${changelog}`); } catch {}
+          if (!content.trim()) fail(`Changelog missing or empty: ${changelog}.`);
+          else if (!changed.includes(changelog)) fail(`${changelog} exists but was not changed in this PR.`);
+          else console.log(`Changelog: ${changelog}`);
+          JS
